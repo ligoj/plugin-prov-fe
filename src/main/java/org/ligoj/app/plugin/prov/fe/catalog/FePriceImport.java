@@ -39,10 +39,9 @@ import org.ligoj.app.plugin.prov.model.VmOs;
 import org.ligoj.bootstrap.core.INamableBean;
 import org.springframework.stereotype.Component;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
+import tools.jackson.core.type.TypeReference;
 
 /**
  * The provisioning price service for Digital Ocean. Manage install or update of prices.<br>
@@ -123,7 +122,7 @@ public class FePriceImport extends AbstractImportCatalogResource {
 
 	@Override
 	protected int getWorkload(final ImportCatalogStatus status) {
-		return 5; // init + get catalog + vm + support+storage
+		return 4; // init + vm + storage + support
 	}
 
 	/**

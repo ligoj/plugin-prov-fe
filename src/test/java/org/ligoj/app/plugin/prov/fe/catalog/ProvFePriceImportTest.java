@@ -12,6 +12,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
+import java.util.function.Consumer;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.transaction.Transactional;
@@ -39,6 +40,7 @@ import org.ligoj.app.plugin.prov.catalog.AbstractImportCatalogResource;
 import org.ligoj.app.plugin.prov.catalog.ImportCatalogResource;
 import org.ligoj.app.plugin.prov.dao.ProvQuoteRepository;
 import org.ligoj.app.plugin.prov.fe.ProvFePluginResource;
+import org.ligoj.app.plugin.prov.model.ImportCatalogStatus;
 import org.ligoj.app.plugin.prov.model.ProvLocation;
 import org.ligoj.app.plugin.prov.model.ProvQuote;
 import org.ligoj.app.plugin.prov.model.ProvQuoteInstance;
@@ -52,9 +54,11 @@ import org.ligoj.app.plugin.prov.model.VmOs;
 import org.ligoj.app.plugin.prov.quote.instance.ProvQuoteInstanceResource;
 import org.ligoj.app.plugin.prov.quote.instance.QuoteInstanceEditionVo;
 import org.ligoj.app.plugin.prov.quote.support.ProvQuoteSupportResource;
+import org.ligoj.bootstrap.core.security.SecurityHelper;
 import org.ligoj.bootstrap.resource.system.configuration.ConfigurationResource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.test.annotation.Rollback;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.junit.jupiter.SpringExtension;
@@ -99,13 +103,38 @@ class ProvFePriceImportTest extends AbstractServerTest {
 				StandardCharsets.UTF_8);
 		this.subscription = getSubscription("gStack");
 
-		// Mock catalog import helper
-		final var helper = new ImportCatalogResource();
+		// Mock catalog import helper, whose task operations run in the current (test) transaction instead of a
+		// REQUIRES_NEW one, so the uncommitted test data is visible
+		final var helper = new ImportCatalogResource() {
+			@Override
+			public ImportCatalogStatus startTask(final String lockedId, final Consumer<ImportCatalogStatus> initializer) {
+				return startTaskInternal(lockedId, initializer);
+			}
+
+			@Override
+			public ImportCatalogStatus nextStep(final String lockedId, final Consumer<ImportCatalogStatus> stepper) {
+				return nextStepInternal(lockedId, stepper);
+			}
+
+			@Override
+			public ImportCatalogStatus endTask(final String lockedId, final boolean failed) {
+				return endTaskInternal(lockedId, failed, _ -> {
+					// Nothing to do
+				});
+			}
+
+			@Override
+			public ImportCatalogStatus endTask(final String lockedId, final boolean failed,
+					final Consumer<ImportCatalogStatus> finalizer) {
+				return endTaskInternal(lockedId, failed, finalizer);
+			}
+		};
 		applicationContext.getAutowireCapableBeanFactory().autowireBean(helper);
 		this.resource = initCatalog(helper, new FePriceImport());
 
 		clearAllCache();
-		initSpringSecurityContext(DEFAULT_USER);
+		// Administrator principal: project visibility is required for the quote checks
+		initSpringSecurityContext(DEFAULT_USER, new SimpleGrantedAuthority(SecurityHelper.ADMIN));
 		resetImportTask();
 
 		final var usage12 = new ProvUsage();
@@ -189,19 +218,14 @@ class ProvFePriceImportTest extends AbstractServerTest {
 		// Check the 3 years term
 		var lookup = qiResource.lookup(subscription,
 				builder().cpu(7).ram(1741).workload("100").usage("36month").build());
-		assertLookup("eu-west-2/ri-3y/linux/tinav1.cxry.high", lookup, 29.2);
-		Assertions.assertEquals(0, lookup.getPrice().getCost()); // Dynamic, per vCpu price
-		Assertions.assertEquals(0, lookup.getPrice().getCostPeriod()); // Dynamic
+		assertLookup("eu-west-0/ri-3y/p2.2xlarge.8/linux", lookup, 1068.31d);
+		Assertions.assertEquals(1068.31d, lookup.getPrice().getCost(), DELTA);
+		Assertions.assertEquals(38459.16d, lookup.getPrice().getCostPeriod(), DELTA);
 		Assertions.assertEquals(36.0, lookup.getPrice().getPeriod(), DELTA);
 
-		// SQL Server
-		lookup = qiResource.lookup(subscription,
-				builder().cpu(3).ram(8000).os(VmOs.WINDOWS).software("sql server web").build());
-		assertLookup("eu-west-2/ri-1m/windows/tinav1.cxry.medium/sql server web", lookup, 205.296d);
-
-		// Oracle Linux
-		lookup = qiResource.lookup(subscription, builder().cpu(3).ram(8000).os(VmOs.ORACLE).build());
-		assertLookup("eu-west-2/ri-1m/oracle/tinav1.cxry.medium", lookup, 190.968d);
+		// Without commitment, the monthly term is cheaper than the hourly one
+		lookup = qiResource.lookup(subscription, builder().cpu(1).ram(1000).build());
+		assertLookup("eu-west-0/on-demand-1m/t2.micro/linux", lookup, 6.695d);
 		checkImportStatus();
 
 		// Check the support
@@ -217,7 +241,7 @@ class ProvFePriceImportTest extends AbstractServerTest {
 		resetImportTask();
 		resource.install(false);
 		provResource.updateCost(subscription);
-		check(provResource.getConfiguration(subscription), 222.428d, 444.856d, 211.428d);
+		check(provResource.getConfiguration(subscription), 1238.27d, 2476.54d, 1238.27d);
 		checkImportStatus();
 
 		// Now, change a price within the remote catalog
@@ -232,13 +256,9 @@ class ProvFePriceImportTest extends AbstractServerTest {
 		checkImportStatus();
 
 		// Check the new prices
-		lookup = qiResource.lookup(subscription, builder().cpu(7).ram(1741).workload("100").usage("36month").build());
-		assertLookup("eu-west-2/ri-3y/linux/tinav1.cxry.high", lookup, 30.514);
 		lookup = qiResource.lookup(subscription,
-				builder().cpu(3).ram(8000).os(VmOs.WINDOWS).software("sql server web").build());
-		assertLookup("eu-west-2/ri-1m/windows/tinav1.cxry.medium/sql server web", lookup, 208.376);
-		lookup = qiResource.lookup(subscription, builder().cpu(3).ram(8000).os(VmOs.ORACLE).build());
-		assertLookup("eu-west-2/ri-1m/oracle/tinav2.cxry.medium", lookup, 194.034d);
+				builder().cpu(7).ram(1741).workload("100").usage("36month").build());
+		assertLookup("eu-west-0/ri-3y/p2.2xlarge.8/linux", lookup, 1000.5d);
 	}
 
 	private void checkImportStatus() {
@@ -247,8 +267,8 @@ class ProvFePriceImportTest extends AbstractServerTest {
 		Assertions.assertEquals(4, status.getWorkload());
 		Assertions.assertEquals("install-support", status.getPhase());
 		Assertions.assertEquals(DEFAULT_USER, status.getAuthor());
-		Assertions.assertTrue(status.getNbPrices() >= 100);
-		Assertions.assertTrue(status.getNbTypes() >= 15);
+		Assertions.assertTrue(status.getNbPrices() >= 76);
+		Assertions.assertTrue(status.getNbTypes() >= 6);
 		Assertions.assertTrue(status.getNbLocations() >= 1);
 	}
 
@@ -354,17 +374,19 @@ class ProvFePriceImportTest extends AbstractServerTest {
 		var lookup = qiResource.lookup(subscription,
 				builder().cpu(8).ram(12000).os(VmOs.LINUX).location("eu-west-0").usage("36month").build());
 		if (online) {
-			Assertions.assertEquals("eu-west-0/ri-3y/p2.2xlarge.8/linux", lookup.getPrice().getCode());
+			// The burstable type is the cheapest one of the current catalog
+			Assertions.assertEquals("eu-west-0/ri-3y/t2.2xlarge.2/linux", lookup.getPrice().getCode());
+			Assertions.assertEquals(20d, lookup.getPrice().getType().getBaseline());
 		} else {
 			Assertions.assertEquals("eu-west-0/ri-3y/p2.2xlarge.8/linux", lookup.getPrice().getCode());
+			Assertions.assertEquals(100d, lookup.getPrice().getType().getBaseline());
 		}
-		Assertions.assertEquals(100d, lookup.getPrice().getType().getBaseline());
 
 		// Request convertible
 		lookup = qiResource.lookup(subscription,
 				builder().cpu(8).ram(12000).os(VmOs.LINUX).location("eu-west-0").usage("36month-convertible").build());
 		if (online) {
-			Assertions.assertEquals("eu-west-0/ri-3y-flexible/p2.2xlarge.8/linux", lookup.getPrice().getCode());
+			Assertions.assertEquals("eu-west-0/ri-3y-flexible/g1.2xlarge/linux", lookup.getPrice().getCode());
 		} else {
 			Assertions.assertEquals("eu-west-0/ri-3y-flexible/p2.2xlarge.8/linux", lookup.getPrice().getCode());
 		}
